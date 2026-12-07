@@ -13,12 +13,17 @@ Built with plain PowerShell + WPF — no install, no dependencies.
 
 ## Run
 
-Double-click **`Chay TaskAlert.bat`**.
+**First time:** double-click **`Chay TaskAlert.bat`**.
+
+The app then creates a **`Task Alert`** shortcut (next to the script and in the Start menu).
+From then on open the app with that shortcut, or type *Task Alert* in Start —
+it starts with **no console window**.
 
 The app lives in the system tray. Press **Ctrl+Alt+T** anywhere to bring it up.
 Tick **Start with Windows** in the app to launch it automatically at sign-in.
 
 > Don't open `TaskAlert.ps1` directly — that only opens it in an editor.
+> Shortcuts are recreated on every start, so moving the folder is fine: run the `.bat` once from the new place.
 
 ## Features
 
@@ -47,6 +52,7 @@ Your tasks are **not** stored next to the code. They are kept in:
 %APPDATA%\TaskAlert\
   tasks.json        your tasks
   categories.json   your categories
+  TaskAlert.ico     icon used by the shortcuts
   error.log         only created if something goes wrong
 ```
 

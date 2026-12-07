@@ -255,15 +255,34 @@ function Get-AlertLabel($t) {
 }
 
 # ---------- Red-dot icon for the system tray ----------
-function New-AppIcon {
-    $bmp = New-Object System.Drawing.Bitmap 32, 32
+function New-AppBitmap([int]$size = 32) {
+    $bmp = New-Object System.Drawing.Bitmap $size, $size
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $k = $size / 32.0
+    $g.ScaleTransform($k, $k)
     $g.FillEllipse((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(211, 47, 47))), 1, 1, 30, 30)
     $g.FillRectangle([System.Drawing.Brushes]::White, 14, 6, 4, 14)
     $g.FillEllipse([System.Drawing.Brushes]::White, 13, 22, 6, 6)
     $g.Dispose()
-    return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    return $bmp
+}
+function New-AppIcon { return [System.Drawing.Icon]::FromHandle((New-AppBitmap 32).GetHicon()) }
+
+# Write a sharp .ico file (PNG inside) for shortcuts
+function Save-AppIconFile([string]$path) {
+    $ms = New-Object IO.MemoryStream
+    $bmp = New-AppBitmap 256
+    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+    $png = $ms.ToArray()
+    $bw = New-Object IO.BinaryWriter ([IO.File]::Create($path))
+    try {
+        $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)          # header: 1 image
+        $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0); $bw.Write([byte]0)  # 256x256
+        $bw.Write([uint16]1); $bw.Write([uint16]32)                                # planes, bpp
+        $bw.Write([uint32]$png.Length); $bw.Write([uint32]22)                      # size, offset
+        $bw.Write($png)
+    } finally { $bw.Close() }
 }
 
 # ======================= XAML: main window =======================
@@ -922,16 +941,37 @@ $script:tray.Visible = $true
 
 # ---------- Start with Windows ----------
 $script:startupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'TaskAlert.lnk'
+
+# Shortcut that starts the app with NO console window:
+# "conhost --headless" runs PowerShell without ever showing a window.
+function New-AppShortcut([string]$lnkPath, [bool]$minimized = $false) {
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut($lnkPath)
+    $sc.TargetPath = Join-Path $env:WINDIR 'System32\conhost.exe'
+    $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $sc.Arguments = "--headless `"$ps`" -NoProfile -STA -ExecutionPolicy Bypass -File `"$script:scriptPath`"$(if ($minimized) { ' -Minimized' })"
+    $sc.WorkingDirectory = Split-Path $script:scriptPath
+    $sc.Description = 'Task Alert - task reminders'
+    if ($script:iconFile -and (Test-Path $script:iconFile)) { $sc.IconLocation = "$script:iconFile,0" }
+    $sc.Save()
+}
+
+# Save the red-dot icon so shortcuts can show it
+$script:iconFile = Join-Path $script:dataDir 'TaskAlert.ico'
+try { Save-AppIconFile $script:iconFile } catch { Write-Log "Icon file: $_" }
+
+# "Task Alert" shortcuts next to the script and in the Start menu (searchable from Start)
+if (-not $env:TASKALERT_DATA) {
+    foreach ($lnk in (Join-Path (Split-Path $script:scriptPath) 'Task Alert.lnk'),
+                     (Join-Path ([Environment]::GetFolderPath('Programs')) 'Task Alert.lnk')) {
+        try { New-AppShortcut $lnk } catch { Write-Log "Shortcut ${lnk}: $_" }
+    }
+}
+
 function Set-Startup([bool]$on) {
     try {
         if ($on) {
-            $ws = New-Object -ComObject WScript.Shell
-            $sc = $ws.CreateShortcut($script:startupLnk)
-            $sc.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            $sc.Arguments = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script:scriptPath`" -Minimized"
-            $sc.WorkingDirectory = Split-Path $script:scriptPath
-            $sc.WindowStyle = 7
-            $sc.Save()
+            New-AppShortcut $script:startupLnk $true
         } elseif (Test-Path $script:startupLnk) {
             Remove-Item $script:startupLnk -Force
         }
