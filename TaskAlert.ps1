@@ -65,6 +65,45 @@ function Add-Workdays([datetime]$d, [int]$n) {
     return $d
 }
 
+# ---------- Repeating tasks: '' (none), 'workday', 'daily', 'weekly' ----------
+# 'hours:N' = every N hours from the start time until 22:00, then again next day at the start time
+$script:hourlyDayEnd = 22
+function Get-RepeatHours([string]$r) { if ($r -match '^hours:(\d+)$') { return [int]$Matches[1] } return 0 }
+function Get-RepeatLabel([string]$r) {
+    $n = Get-RepeatHours $r
+    if ($n) { return "Every $n hour$(if ($n -gt 1) { 's' })" }
+    switch ($r) { 'workday' { 'Every workday' } 'daily' { 'Every day' } 'weekly' { 'Every week' } default { '' } }
+}
+function Test-Repeat($t) { return [bool]([string]$t.Repeat) }
+
+# Next time after $after. Daily/weekly keep the same clock time.
+# Hourly: $startMin = minutes after midnight of the first reminder of each day.
+function Get-NextOccurrence([datetime]$dl, [string]$r, [datetime]$after, [int]$startMin = -1) {
+    $n = Get-RepeatHours $r
+    if ($startMin -lt 0) { $startMin = $dl.Hour * 60 + $dl.Minute }
+    $d = $dl
+    do {
+        if ($n) {
+            $c = $d.AddHours($n)
+            # Past 22:00 (or past midnight): wait until tomorrow's start time
+            if ($c.Date -ne $d.Date -or $c -gt $d.Date.AddHours($script:hourlyDayEnd)) {
+                $c = $d.Date.AddDays(1).AddMinutes($startMin)
+            }
+            # Far behind (PC was off for days): jump straight to today
+            if ($c -lt $after.Date) { $c = $after.Date.AddMinutes($startMin) }
+            $d = $c
+        } else {
+            switch ($r) {
+                'workday' { $d = Get-Workday $d.AddDays(1) }
+                'daily'   { $d = $d.AddDays(1) }
+                'weekly'  { $d = $d.AddDays(7) }
+                default   { return $null }
+            }
+        }
+    } while ($d -le $after)
+    return $d
+}
+
 function Format-Span([TimeSpan]$ts) {
     $neg = $ts.TotalSeconds -lt 0
     if ($neg) { $ts = $ts.Negate() }
@@ -86,11 +125,13 @@ $script:dayMap = @{
     'wednesday' = 3; 'wed' = 3; 't4' = 3; '4' = 3
     'thursday' = 4; 'thurs' = 4; 'thur' = 4; 'thu' = 4; 't5' = 4; '5' = 4
     'friday' = 5; 'fri' = 5; 't6' = 5; '6' = 5
+    'saturday' = 6; 'sat' = 6; 't7' = 6; '7' = 6
+    'sunday' = 0; 'sun' = 0; 'cn' = 0
 }
 
 function Remove-Match([string]$s, $m) { return $s.Remove($m.Index, $m.Length).Insert($m.Index, ' ') }
 
-function ConvertFrom-QuickText([string]$text, [datetime]$now = (Get-Date)) {
+function ConvertFrom-QuickText([string]$text, [datetime]$now = (Get-Date), [bool]$personal = $false) {
     $o = $script:rxOpt
     $s = " $text "
     $date = $null; $hour = $null; $min = 0; $exact = $null
@@ -152,7 +193,7 @@ function ConvertFrom-QuickText([string]$text, [datetime]$now = (Get-Date)) {
             @{ rx = '\b(tomorrow|tmrw|tmr|tmw)\b|ngày mai|\bmai\b';           kind = 'tomorrow' }
             @{ rx = '\bend of (the )?week\b|\beow\b|cuối tuần';              kind = 'eow' }
             @{ rx = '\bnext week\b|tuần sau|tuần tới';                        kind = 'nextweek' }
-            @{ rx = '\b(?:next\s+)?(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|t[2-6])\b|thứ\s*([2-6])'; kind = 'weekday' }
+            @{ rx = '\b(?:next\s+)?(monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thur|thu|friday|fri|saturday|sat|sunday|sun|t[2-7]|cn)\b|thứ\s*([2-7])|(chủ\s*nhật)'; kind = 'weekday' }
         )
         foreach ($r in $rules) {
             $m = [regex]::Match($s, $r.rx, $o)
@@ -170,7 +211,8 @@ function ConvertFrom-QuickText([string]$text, [datetime]$now = (Get-Date)) {
                     while ($date.DayOfWeek -ne 'Monday') { $date = $date.AddDays(1) }
                 }
                 'weekday' {
-                    $key = if ($m.Groups[1].Success) { $m.Groups[1].Value.ToLower() } else { $m.Groups[2].Value }
+                    $key = if ($m.Groups[1].Success) { $m.Groups[1].Value.ToLower() }
+                           elseif ($m.Groups[2].Success) { $m.Groups[2].Value } else { 'cn' }
                     $target = $script:dayMap[$key]
                     $date = $now.Date.AddDays(1)
                     while ([int]$date.DayOfWeek -ne $target) { $date = $date.AddDays(1) }
@@ -193,21 +235,22 @@ function ConvertFrom-QuickText([string]$text, [datetime]$now = (Get-Date)) {
         if ($null -eq $hour) { $hour = 17; $min = 0; [void]$notes.Add('no time given, using 17:00') }
         $dl = $date.AddHours($hour).AddMinutes($min)
     }
-    # Keep the deadline inside working hours 08:00-17:59
-    if ($dl -and $dl.Hour -lt 8) {
+    # Work tasks: keep the deadline inside working hours 08:00-17:59 on workdays (personal reminders: any time)
+    if ($personal) { }
+    elseif ($dl -and $dl.Hour -lt 8) {
         $dl = $dl.Date.AddHours(8); [void]$notes.Add('before work hours, set to 08:00')
     } elseif ($dl -and $dl.Hour -gt 17) {
         $dl = $dl.Date.AddHours(17); [void]$notes.Add('after work hours, set to 17:00')
         if ($dl -le $now) { $dl = (Add-Workdays $now.Date 1).AddHours(8); [void]$notes.Add('so next workday 08:00') }
     }
-    if ($dl -and (Test-Weekend $dl)) {
+    if (-not $personal -and $dl -and (Test-Weekend $dl)) {
         $dl = (Get-Workday $dl.Date).AddHours($dl.Hour).AddMinutes($dl.Minute)
         [void]$notes.Add('weekend, moved to Monday')
     }
 
     # --- task name = whatever is left, minus filler words at the edges ---
     $name = ($s -replace '\s+', ' ').Trim()
-    $filler = '^(at|by|on|due|before|until|lúc|vào|trước)\s+|\s+(at|by|on|due|before|until|lúc|vào|trước)$|^(at|by|on|lúc|vào)$'
+    $filler = '^(at|by|on|due|before|until|from|starting|lúc|vào|trước|từ)\s+|\s+(at|by|on|due|before|until|from|starting|lúc|vào|trước|từ)$|^(at|by|on|lúc|vào)$'
     do {
         $prev = $name
         $name = ([regex]::Replace($name, $filler, '', $o)).Trim(' ', ',', '-', ';', ':', '.')
@@ -223,7 +266,11 @@ function Load-Tasks {
         $raw = [IO.File]::ReadAllText($script:dataFile, [Text.Encoding]::UTF8)
         if ($raw.Trim()) {
             $arr = ConvertFrom-Json $raw
-            foreach ($t in $arr) { if ($t -and $t.Id) { [void]$script:tasks.Add($t) } }
+            foreach ($t in $arr) {
+                # Tolerate a list nested inside the list (flatten it)
+                $items = if ($t -and $t.PSObject.Properties['value'] -and -not $t.PSObject.Properties['Id']) { @($t.value) } else { @($t) }
+                foreach ($x in $items) { if ($x -and $x -isnot [array] -and $x.Id -is [string]) { [void]$script:tasks.Add($x) } }
+            }
         }
     } catch {
         Write-Log "Load failed: $_"
@@ -243,6 +290,21 @@ function Save-Tasks {
 function Find-Task($id) {
     foreach ($t in $script:tasks) { if ($t.Id -eq $id) { return $t } }
     return $null
+}
+
+# Roll a repeating task forward to its next time; returns the new time
+function Move-TaskToNextRepeat($t) {
+    $dl = Get-TaskDate $t.Deadline
+    $startMin = if ($t.PSObject.Properties['RepeatStart'] -and $null -ne $t.RepeatStart) { [int]$t.RepeatStart } else { -1 }
+    $next = Get-NextOccurrence $dl ([string]$t.Repeat) (Get-Date) $startMin
+    if (-not $next) { return $null }
+    $gap = [math]::Max(0, [int]$t.AlertMinutes)
+    $t.Deadline = Format-TaskDate $next
+    $t.AlertAt = Format-TaskDate ($next.AddMinutes(-$gap))
+    $t.Fired = $false
+    $t.DeadlineFired = ($gap -eq 0)
+    $t.Done = $false
+    return $next
 }
 
 function Get-AlertLabel($t) {
@@ -289,7 +351,7 @@ function Save-AppIconFile([string]$path) {
 $mainXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Task Alert" Width="980" Height="790" MinWidth="820" MinHeight="620"
+        Title="Task Alert" Width="980" Height="830" MinWidth="820" MinHeight="620"
         WindowStartupLocation="CenterScreen" Background="#F4F5F7"
         FontFamily="Segoe UI" FontSize="13">
   <Window.Resources>
@@ -314,6 +376,42 @@ $mainXaml = @'
       <Setter Property="BorderBrush" Value="#FFB74D"/>
       <Setter Property="Foreground" Value="#B71C1C"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style x:Key="TypeBtn" TargetType="RadioButton">
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#CFD4DA"/>
+      <Setter Property="Foreground" Value="#444"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1.5" CornerRadius="15" Padding="14,4">
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="WorkBtn" TargetType="RadioButton" BasedOn="{StaticResource TypeBtn}">
+      <Style.Triggers>
+        <Trigger Property="IsChecked" Value="True">
+          <Setter Property="Background" Value="#C62828"/>
+          <Setter Property="BorderBrush" Value="#B71C1C"/>
+          <Setter Property="Foreground" Value="White"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="PersonalBtn" TargetType="RadioButton" BasedOn="{StaticResource TypeBtn}">
+      <Style.Triggers>
+        <Trigger Property="IsChecked" Value="True">
+          <Setter Property="Background" Value="#1E88E5"/>
+          <Setter Property="BorderBrush" Value="#1565C0"/>
+          <Setter Property="Foreground" Value="White"/>
+        </Trigger>
+      </Style.Triggers>
     </Style>
     <Style x:Key="DayButton" TargetType="CalendarDayButton">
       <Setter Property="Cursor" Value="Hand"/>
@@ -392,6 +490,30 @@ $mainXaml = @'
         </StackPanel>
       </Grid>
       <Separator Margin="0,0,0,12" Background="#EEE"/>
+      <Grid Margin="0,0,0,10">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="80"/>
+          <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <TextBlock Text="Type" Foreground="#555" VerticalAlignment="Center"/>
+        <StackPanel Grid.Column="1" Orientation="Horizontal">
+          <RadioButton x:Name="rbWork" GroupName="taskType" Style="{StaticResource WorkBtn}" IsChecked="True"
+                       ToolTip="Work task: red alert, Mon-Fri, 08-17">
+            <StackPanel Orientation="Horizontal">
+              <Ellipse Width="10" Height="10" Fill="#E53935" Stroke="White" StrokeThickness="1" Margin="0,0,7,0" VerticalAlignment="Center"/>
+              <TextBlock Text="Work task"/>
+            </StackPanel>
+          </RadioButton>
+          <RadioButton x:Name="rbPersonal" GroupName="taskType" Style="{StaticResource PersonalBtn}"
+                       ToolTip="Personal reminder: blue alert, any day, any hour">
+            <StackPanel Orientation="Horizontal">
+              <Ellipse Width="10" Height="10" Fill="#1E88E5" Stroke="White" StrokeThickness="1" Margin="0,0,7,0" VerticalAlignment="Center"/>
+              <TextBlock Text="Personal"/>
+            </StackPanel>
+          </RadioButton>
+          <TextBlock x:Name="tbTypeHint" Foreground="#888" FontSize="12" VerticalAlignment="Center" Margin="6,0,0,0"/>
+        </StackPanel>
+      </Grid>
       <Grid>
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="80"/>
@@ -407,9 +529,9 @@ $mainXaml = @'
 
         <TextBlock Style="{StaticResource Label}" Text="Task"/>
         <DockPanel Grid.Column="1" Margin="0,0,0,8">
-          <Button x:Name="btnCats" DockPanel.Dock="Right" Content="⚙" Padding="8,2" Margin="6,0,0,0" ToolTip="Add / rename / delete categories"/>
+          <Button x:Name="btnCats" DockPanel.Dock="Right" Content="⚙" Padding="8,2" Margin="6,0,0,0" ToolTip="Add / rename / delete projects"/>
           <ComboBox x:Name="cbCategory" DockPanel.Dock="Right" Width="160"/>
-          <TextBlock DockPanel.Dock="Right" Text="Category" Foreground="#555" VerticalAlignment="Center" Margin="14,0,8,0"/>
+          <TextBlock x:Name="lblProject" DockPanel.Dock="Right" Text="Project" Foreground="#555" VerticalAlignment="Center" Margin="14,0,8,0"/>
           <TextBox x:Name="txtName" Padding="6,4"/>
         </DockPanel>
 
@@ -420,7 +542,7 @@ $mainXaml = @'
           <TextBlock x:Name="tbLinks" TextWrapping="Wrap" Margin="2,4,0,0" Visibility="Collapsed"/>
         </StackPanel>
 
-        <TextBlock Grid.Row="2" Style="{StaticResource Label}" Text="Deadline"/>
+        <TextBlock x:Name="lblDeadline" Grid.Row="2" Style="{StaticResource Label}" Text="Deadline"/>
         <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,0,0,8">
           <DatePicker x:Name="dpDeadline" Width="160" SelectedDateFormat="Short" ToolTip="Sat/Sun are days off and can't be picked"/>
           <ComboBox x:Name="cbHour" Width="60" Margin="10,0,4,0" ToolTip="Hour (working hours 08-17)"/>
@@ -444,6 +566,18 @@ $mainXaml = @'
             <ComboBoxItem Tag="1440" Content="1 day before"/>
             <ComboBoxItem Tag="-1" Content="Custom time..."/>
           </ComboBox>
+          <TextBlock Text="Repeat" Foreground="#555" VerticalAlignment="Center" Margin="18,0,8,0"/>
+          <ComboBox x:Name="cbRepeat" Width="185" ToolTip="Remind again at the same time, over and over">
+            <ComboBoxItem Tag="" Content="No repeat" IsSelected="True"/>
+            <ComboBoxItem Tag="workday" Content="🔁 Every workday (Mon-Fri)"/>
+            <ComboBoxItem Tag="daily" Content="🔁 Every day"/>
+            <ComboBoxItem Tag="weekly" Content="🔁 Every week"/>
+            <ComboBoxItem Tag="hours" Content="🔁 Every ... hours"/>
+          </ComboBox>
+          <StackPanel x:Name="pnlHours" Orientation="Horizontal" Visibility="Collapsed" Margin="8,0,0,0">
+            <ComboBox x:Name="cbRepeatHours" Width="58" IsEditable="True" ToolTip="Type or pick the number of hours (1-12)"/>
+            <TextBlock Text="hours  (until 22:00)" Foreground="#555" VerticalAlignment="Center" Margin="6,0,0,0"/>
+          </StackPanel>
           <StackPanel x:Name="pnlCustom" Orientation="Horizontal" Visibility="Collapsed" Margin="10,0,0,0">
             <DatePicker x:Name="dpAlert" Width="160"/>
             <ComboBox x:Name="cbAlertHour" Width="60" Margin="10,0,4,0"/>
@@ -483,8 +617,23 @@ $mainXaml = @'
       </ListView.ItemContainerStyle>
       <ListView.View>
         <GridView>
-          <GridViewColumn Header="Task" Width="170" DisplayMemberBinding="{Binding Name}"/>
-          <GridViewColumn Header="Category" Width="105">
+          <GridViewColumn Header="Task" Width="160">
+            <GridViewColumn.CellTemplate>
+              <DataTemplate>
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse x:Name="dot" Width="9" Height="9" Fill="#1E88E5" Margin="0,0,6,0" VerticalAlignment="Center" Visibility="Collapsed"
+                           ToolTip="Personal reminder (blue alert)"/>
+                  <TextBlock Text="{Binding Name}"/>
+                </StackPanel>
+                <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding IsPersonal}" Value="True">
+                    <Setter TargetName="dot" Property="Visibility" Value="Visible"/>
+                  </DataTrigger>
+                </DataTemplate.Triggers>
+              </DataTemplate>
+            </GridViewColumn.CellTemplate>
+          </GridViewColumn>
+          <GridViewColumn Header="Project" Width="105">
             <GridViewColumn.CellTemplate>
               <DataTemplate>
                 <Border x:Name="catBox" Background="#E3F2FD" BorderBrush="#90CAF9" BorderThickness="1" CornerRadius="9"
@@ -499,7 +648,7 @@ $mainXaml = @'
               </DataTemplate>
             </GridViewColumn.CellTemplate>
           </GridViewColumn>
-          <GridViewColumn Header="Details" Width="110" DisplayMemberBinding="{Binding DetailsShort}"/>
+          <GridViewColumn Header="Details" Width="85" DisplayMemberBinding="{Binding DetailsShort}"/>
           <GridViewColumn Width="185">
             <GridViewColumn.Header>
               <TextBlock Text="⏰ DEADLINE" FontWeight="Bold" Foreground="#C62828"/>
@@ -511,6 +660,11 @@ $mainXaml = @'
                   <TextBlock x:Name="dlText" Text="{Binding DeadlineText}" FontWeight="Bold" FontSize="13.5" Foreground="#B71C1C"/>
                 </Border>
                 <DataTemplate.Triggers>
+                  <DataTrigger Binding="{Binding IsPersonal}" Value="True">
+                    <Setter TargetName="dlBox" Property="Background" Value="#E3F2FD"/>
+                    <Setter TargetName="dlBox" Property="BorderBrush" Value="#64B5F6"/>
+                    <Setter TargetName="dlText" Property="Foreground" Value="#0D47A1"/>
+                  </DataTrigger>
                   <DataTrigger Binding="{Binding State}" Value="overdue">
                     <Setter TargetName="dlBox" Property="Background" Value="#C62828"/>
                     <Setter TargetName="dlBox" Property="BorderBrush" Value="#B71C1C"/>
@@ -526,7 +680,7 @@ $mainXaml = @'
               </DataTemplate>
             </GridViewColumn.CellTemplate>
           </GridViewColumn>
-          <GridViewColumn Header="Remind" Width="105" DisplayMemberBinding="{Binding AlertText}"/>
+          <GridViewColumn Header="Remind" Width="140" DisplayMemberBinding="{Binding AlertText}"/>
           <GridViewColumn Header="Time left" Width="130" DisplayMemberBinding="{Binding Remaining}"/>
           <GridViewColumn Header="Status" Width="85" DisplayMemberBinding="{Binding StatusText}"/>
         </GridView>
@@ -639,6 +793,13 @@ $script:brRed1    = New-Brush '#E53935'
 $script:brRed2    = New-Brush '#7F0000'
 $script:brYellow  = New-Brush '#FFEB3B'
 $script:brBorder2 = New-Brush '#FF5252'
+# Personal reminders flash blue instead of red
+$script:brBlue1     = New-Brush '#1E88E5'
+$script:brBlue2     = New-Brush '#0D47A1'
+$script:brBlueEdge1 = New-Brush '#E3F2FD'
+$script:brBlueEdge2 = New-Brush '#42A5F5'
+$script:brBlueText  = New-Brush '#0D47A1'
+function Test-BlueTask($t) { return [bool]$t.Personal }
 
 # ======================= App & windows =======================
 $script:app = New-Object System.Windows.Application
@@ -649,7 +810,7 @@ $script:main = [Windows.Markup.XamlReader]::Parse($mainXaml)
 foreach ($n in 'txtCount','txtName','txtDetails','dpDeadline','cbHour','cbMinute','cbAlert','pnlCustom','dpAlert',
                'cbAlertHour','cbAlertMinute','btnAdd','btnClear','txtMsg','lvTasks','btnDone','btnDelete','chkShowDone','chkStartup',
                'tbLinks','pnlDetail','tbDetail','btnEdit','txtQuick','tbQuickHint','qToday','qTomorrow','qNextMon','qEow',
-               'cbCategory','btnCats') {
+               'cbCategory','btnCats','cbRepeat','rbWork','rbPersonal','tbTypeHint','lblProject','lblDeadline','pnlHours','cbRepeatHours') {
     Set-Variable -Name $n -Value $script:main.FindName($n) -Scope Script
 }
 
@@ -661,18 +822,33 @@ $script:main.Icon = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHIco
 # ---------- 24h time pickers: [hour 00-23] : [minute 00-59] ----------
 $script:workStart = 8
 $script:workEnd   = 17
-$hours = $script:workStart..$script:workEnd | ForEach-Object { '{0:00}' -f $_ }
+# Hours offered right now: 08-17 for work tasks, 00-23 for personal reminders
+$script:hourMin = $script:workStart
+$script:hourMax = $script:workEnd
 $mins  = 0..59 | ForEach-Object { '{0:00}' -f $_ }
-foreach ($h in $hours) { [void]$cbHour.Items.Add($h); [void]$cbAlertHour.Items.Add($h) }
 foreach ($m in $mins)  { [void]$cbMinute.Items.Add($m); [void]$cbAlertMinute.Items.Add($m) }
+
+function Set-HourRange([int]$min, [int]$max) {
+    $script:hourMin = $min; $script:hourMax = $max
+    foreach ($cb in $cbHour, $cbAlertHour) {
+        $sel = [string]$cb.SelectedItem
+        $cb.Items.Clear()
+        foreach ($h in $min..$max) { [void]$cb.Items.Add('{0:00}' -f $h) }
+        if ($sel) {
+            $h = [math]::Min([math]::Max([int]$sel, $min), $max)
+            $cb.SelectedIndex = $h - $min
+        } else { $cb.SelectedIndex = 0 }
+    }
+}
+Set-HourRange $script:workStart $script:workEnd
 
 # Put a date + time into a (DatePicker, hour, minute) set
 function Set-PickedDateTime($dp, $cbH, $cbM, [datetime]$d) {
     $dp.SelectedDate = $d.Date
     $dp.DisplayDate = $d.Date
-    # Hour list only has working hours (08-17); clamp anything outside
-    $h = [math]::Min([math]::Max($d.Hour, $script:workStart), $script:workEnd)
-    $cbH.SelectedIndex = $h - $script:workStart
+    # Clamp to the hours offered (work tasks: 08-17)
+    $h = [math]::Min([math]::Max($d.Hour, $script:hourMin), $script:hourMax)
+    $cbH.SelectedIndex = $h - $script:hourMin
     $cbM.SelectedIndex = if ($d.Hour -eq $h) { $d.Minute } else { 0 }
 }
 # Read date + time from a picker set; $null if no date picked
@@ -681,15 +857,48 @@ function Get-PickedDateTime($dp, $cbH, $cbM) {
     return ([datetime]$dp.SelectedDate).Date.AddHours([int]$cbH.SelectedItem).AddMinutes([int]$cbM.SelectedItem)
 }
 
-# ---------- Block Sat & Sun in the calendars (1 year back to 5 years ahead) ----------
-foreach ($dp in $dpDeadline, $dpAlert) {
-    $sat = (Get-Date).Date.AddYears(-1)
-    while ($sat.DayOfWeek -ne 'Saturday') { $sat = $sat.AddDays(1) }
-    $end = (Get-Date).Date.AddYears(5)
-    while ($sat -lt $end) {
-        $dp.BlackoutDates.Add((New-Object System.Windows.Controls.CalendarDateRange($sat, $sat.AddDays(1))))
-        $sat = $sat.AddDays(7)
+# ---------- Block Sat & Sun in the calendars (work tasks only; 1 year back to 5 years ahead) ----------
+function Set-WeekendBlock([bool]$on) {
+    foreach ($dp in $dpDeadline, $dpAlert) {
+        $dp.BlackoutDates.Clear()
+        if (-not $on) { continue }
+        # A blacked-out day can't stay selected: move it to Monday first
+        if ($dp.SelectedDate -and (Test-Weekend ([datetime]$dp.SelectedDate))) {
+            $dp.SelectedDate = Get-Workday ([datetime]$dp.SelectedDate)
+            $dp.DisplayDate = [datetime]$dp.SelectedDate
+        }
+        $sat = (Get-Date).Date.AddYears(-1)
+        while ($sat.DayOfWeek -ne 'Saturday') { $sat = $sat.AddDays(1) }
+        $end = (Get-Date).Date.AddYears(5)
+        while ($sat -lt $end) {
+            $dp.BlackoutDates.Add((New-Object System.Windows.Controls.CalendarDateRange($sat, $sat.AddDays(1))))
+            $sat = $sat.AddDays(7)
+        }
     }
+}
+Set-WeekendBlock $true
+
+# ---------- Task type: Work task (red, Mon-Fri 08-17) or Personal (blue, any day/hour) ----------
+$script:formPersonal = $false
+$script:typeAuto = $true   # false while code sets the switch
+function Set-FormType([bool]$personal) {
+    $script:formPersonal = $personal
+    $script:typeAuto = $false
+    $rbPersonal.IsChecked = $personal
+    $rbWork.IsChecked = -not $personal
+    $script:typeAuto = $true
+    $vis = if ($personal) { 'Collapsed' } else { 'Visible' }
+    $cbCategory.Visibility = $vis; $btnCats.Visibility = $vis; $lblProject.Visibility = $vis
+    $lblDeadline.Text = if ($personal) { 'Time' } else { 'Deadline' }
+    if ($personal) { Set-HourRange 0 23 } else { Set-HourRange $script:workStart $script:workEnd }
+    # "Every N hours" is for personal reminders only
+    foreach ($it in $cbRepeat.Items) {
+        if ([string]$it.Tag -eq 'hours') { $it.Visibility = if ($personal) { 'Visible' } else { 'Collapsed' } }
+    }
+    if (-not $personal -and [string]$cbRepeat.SelectedItem.Tag -eq 'hours') { Select-RepeatOption '' }
+    Set-WeekendBlock (-not $personal)
+    $tbTypeHint.Text = if ($personal) { 'Blue alert  ·  any day, any hour' } else { 'Red alert  ·  Mon-Fri, 08:00-17:00' }
+    if (Get-Command Update-QuickButtons -ErrorAction SilentlyContinue) { Update-QuickButtons }
 }
 
 function Show-Msg([string]$text, [bool]$isError = $false) {
@@ -711,6 +920,28 @@ function Set-EditMode($t) {
     }
 }
 
+# Hours box for "Every ... hours": pick 1-12 or type a number
+foreach ($n in 1..12) { [void]$cbRepeatHours.Items.Add([string]$n) }
+$cbRepeatHours.Text = '2'
+
+function Select-RepeatOption([string]$r) {
+    $n = Get-RepeatHours $r
+    if ($n) { $cbRepeatHours.Text = [string]$n; $r = 'hours' }
+    foreach ($it in $cbRepeat.Items) {
+        if ([string]$it.Tag -eq $r) { $cbRepeat.SelectedItem = $it; return }
+    }
+    $cbRepeat.SelectedIndex = 0
+}
+# 'hours:N' for "Every N hours" ('hours:0' if the number typed is not valid)
+function Get-FormRepeat {
+    $tag = [string]$cbRepeat.SelectedItem.Tag
+    if ($tag -ne 'hours') { return $tag }
+    $n = 0
+    if (-not [int]::TryParse(([string]$cbRepeatHours.Text).Trim(), [ref]$n) -or $n -lt 1 -or $n -gt 12) { $n = 0 }
+    return "hours:$n"
+}
+$script:repeatAuto = $true   # false while the form is being filled by code
+
 function Select-AlertOption([int]$minutes) {
     foreach ($it in $cbAlert.Items) {
         if ([int]$it.Tag -eq $minutes) { $cbAlert.SelectedItem = $it; return $true }
@@ -727,11 +958,14 @@ function Edit-Task($t, [bool]$asCopy = $false) {
     $al = Get-TaskDate $t.AlertAt
     $now = Get-Date
     $msg = if ($asCopy) { "Copy of: $($t.Name) - adjust it, then click Add task." } else { "Editing: $($t.Name)" }
+    $personal = [bool]$t.Personal
+    Set-FormType $personal
     if ($dl -le $now) {
-        # Old deadline has passed: suggest the next workday, same time
-        $dl = (Add-Workdays $now.Date 1).AddHours($dl.Hour).AddMinutes($dl.Minute)
-        $msg = 'Old deadline has passed - moved to the next workday. Adjust it, then click Save.'
-    } elseif (Test-Weekend $dl) {
+        # Old deadline has passed: suggest the next (work)day, same time
+        $day = if ($personal) { $now.Date.AddDays(1) } else { Add-Workdays $now.Date 1 }
+        $dl = $day.AddHours($dl.Hour).AddMinutes($dl.Minute)
+        $msg = 'Old time has passed - moved to the next day. Adjust it, then click Save.'
+    } elseif (-not $personal -and (Test-Weekend $dl)) {
         $dl = Get-Workday $dl
         $msg = 'Old deadline was on a weekend - moved to Monday. Check it, then click Save.'
     }
@@ -740,10 +974,13 @@ function Edit-Task($t, [bool]$asCopy = $false) {
     $m = [int]$t.AlertMinutes
     if ($m -lt 0 -or -not (Select-AlertOption $m)) {
         [void](Select-AlertOption -1)
-        if ($al -gt $dl -or $al -le $now -or (Test-Weekend $al)) { $al = $dl }
+        if ($al -gt $dl -or $al -le $now -or (-not $personal -and (Test-Weekend $al))) { $al = $dl }
         Set-PickedDateTime $dpAlert $cbAlertHour $cbAlertMinute $al
     }
     Update-CategoryCombo ([string]$t.Category)
+    $script:repeatAuto = $false
+    Select-RepeatOption ([string]$t.Repeat)
+    $script:repeatAuto = $true
     if ($asCopy) { Set-EditMode $null } else { Set-EditMode $t }
     $txtName.Focus() | Out-Null
     $txtName.SelectAll()
@@ -764,6 +1001,8 @@ function Reset-Form {
     Set-EditMode $null
     $txtName.Text = ''
     $txtDetails.Text = ''
+    # Always back to "Work task", so a work task is never added as blue by mistake
+    Set-FormType $false
     # Default deadline: always the NEXT workday, at the next full hour (kept within working hours 08-17)
     $h = (Get-Date).AddHours(1).Hour
     if ($h -lt $script:workStart) { $h = $script:workStart } elseif ($h -gt $script:workEnd) { $h = $script:workEnd }
@@ -771,10 +1010,21 @@ function Reset-Form {
     Set-PickedDateTime $dpDeadline $cbHour $cbMinute $d
     [void](Select-AlertOption 240)
     Set-PickedDateTime $dpAlert $cbAlertHour $cbAlertMinute $d
+    $script:repeatAuto = $false
+    Select-RepeatOption ''
+    $script:repeatAuto = $true
     $txtName.Focus() | Out-Null
 }
 
 # ---------- Task list ----------
+# Remind column: "4 hrs before", or "🔁 Every workday" / "🔁 Every day, 1 hr before"
+function Get-ListAlertText($t) {
+    if (-not (Test-Repeat $t)) { return Get-AlertLabel $t }
+    $s = '🔁 ' + (Get-RepeatLabel ([string]$t.Repeat))
+    if ([int]$t.AlertMinutes -gt 0) { $s += ', ' + (Get-AlertLabel $t) }
+    return $s
+}
+
 function Update-List {
     $selId = $null
     if ($lvTasks.SelectedItem) { $selId = $lvTasks.SelectedItem.Id }
@@ -795,9 +1045,9 @@ function Update-List {
         $short = ($det -replace '\s*\r?\n\s*', ' ')
         if ($short.Length -gt 40) { $short = $short.Substring(0, 40) + '…' }
         [void]$items.Add([pscustomobject]@{
-            Id = $t.Id; Name = $t.Name; CategoryText = [string]$t.Category
+            Id = $t.Id; Name = $t.Name; CategoryText = [string]$t.Category; IsPersonal = [bool]$t.Personal
             Details =$(if ($det) { $det } else { $null }); DetailsShort = $short
-            DeadlineText = Format-Show $dl; AlertText = Get-AlertLabel $t
+            DeadlineText = Format-Show $dl; AlertText = Get-ListAlertText $t
             Remaining = $remain; StatusText = $status; State = $state
         })
     }
@@ -824,8 +1074,12 @@ function Update-AlertText($w) {
     if (-not $t) { return }
     $dl = Get-TaskDate $t.Deadline
     $now = Get-Date
-    $w.FindName('tTitle').Text = if ($dl -le $now) { '⚠  DEADLINE REACHED!' } else { '⏰  DEADLINE COMING UP' }
-    $w.FindName('tDeadline').Text = 'Deadline: {0}   •   {1}' -f (Format-Show $dl), (Format-Span ($dl - $now))
+    $personal = [bool]$t.Personal
+    $w.FindName('tTitle').Text = if (Test-Repeat $t) { '🔁  ' + (Get-RepeatLabel ([string]$t.Repeat)).ToUpper() + ' REMINDER' }
+                                 elseif ($personal) { '🔔  REMINDER' }
+                                 elseif ($dl -le $now) { '⚠  DEADLINE REACHED!' } else { '⏰  DEADLINE COMING UP' }
+    $w.FindName('tDeadline').Text = if ((Test-Repeat $t) -or $personal) { 'Time: {0}' -f (Format-Show $dl) }
+                                    else { 'Deadline: {0}   •   {1}' -f (Format-Show $dl), (Format-Span ($dl - $now)) }
 }
 
 $script:onAlertButton = {
@@ -838,10 +1092,14 @@ $script:onAlertButton = {
             $now = Get-Date
             $deadlinePassed = (Get-TaskDate $t.Deadline) -le $now
             switch ($action) {
-                'done' { $t.Done = $true }
+                'done' {
+                    # Repeating: done for this time, wait for the next one
+                    if (Test-Repeat $t) { [void](Move-TaskToNextRepeat $t) } else { $t.Done = $true }
+                }
                 'ack' {
                     if ($info.Kind -eq 'deadline') { $t.DeadlineFired = $true }
                     else { $t.Fired = $true; if ($deadlinePassed) { $t.DeadlineFired = $true } }
+                    if ((Test-Repeat $t) -and $t.DeadlineFired) { [void](Move-TaskToNextRepeat $t) }
                 }
                 default {
                     # Snooze N minutes
@@ -859,14 +1117,20 @@ $script:onAlertButton = {
 
 function Show-Alert($t, [string]$kind) {
     $w = [Windows.Markup.XamlReader]::Parse($alertXaml)
-    $w.Tag = @{ Id = $t.Id; Kind = $kind }
+    $blue = Test-BlueTask $t
+    $w.Tag = @{ Id = $t.Id; Kind = $kind; Blue = $blue }
+    if ($blue) { $w.FindName('bd').Background = $script:brBlue1; $w.FindName('bd').BorderBrush = $script:brBlueEdge1 }
     $w.Title = "Task Alert - $($t.Name)"
     $w.FindName('tName').Text = $t.Name
     $det = $w.FindName('tDetails')
     if ($t.Details) { [void](Set-LinkedText $det ($t.Details -replace '\s*\r?\n\s*', ' ') $false $script:brYellow) }
     else { $det.Visibility = 'Collapsed' }
     Update-AlertText $w
-    foreach ($b in $w.FindName('pnlButtons').Children) { $b.add_Click($script:onAlertButton) }
+    foreach ($b in $w.FindName('pnlButtons').Children) {
+        $b.add_Click($script:onAlertButton)
+        if ($blue) { $b.Foreground = $script:brBlueText }
+        if ((Test-Repeat $t) -and [string]$b.Tag -eq 'done') { $b.Content = 'Done for now' }
+    }
     $script:alertWindows[$t.Id] = $w
     [void]$script:alertOrder.Add($w)
     Set-AlertPositions
@@ -889,6 +1153,14 @@ function Test-Alerts {
     foreach ($t in @($script:tasks)) {
         if ($t.Done -or $script:alertWindows.ContainsKey($t.Id)) { continue }
         try {
+            # "Every N hours": a reminder missed while the PC was off/asleep is skipped quietly
+            # (no popup right after turning the PC on) - just move on to the next time
+            if ((Get-RepeatHours ([string]$t.Repeat)) -and -not $t.Fired -and
+                (Get-TaskDate $t.AlertAt) -le $now.AddMinutes(-15)) {
+                [void](Move-TaskToNextRepeat $t)
+                Save-Tasks; $changed = $true
+                continue
+            }
             if (-not $t.Fired) {
                 if ((Get-TaskDate $t.AlertAt) -le $now) { Show-Alert $t 'alert'; $changed = $true }
             } elseif (-not $t.DeadlineFired) {
@@ -903,7 +1175,10 @@ function Update-Flash {
     $script:flashOn = -not $script:flashOn
     foreach ($w in $script:alertOrder) {
         $bd = $w.FindName('bd')
-        if ($script:flashOn) { $bd.Background = $script:brRed1; $bd.BorderBrush = $script:brYellow }
+        if ($w.Tag.Blue) {
+            if ($script:flashOn) { $bd.Background = $script:brBlue1; $bd.BorderBrush = $script:brBlueEdge1 }
+            else { $bd.Background = $script:brBlue2; $bd.BorderBrush = $script:brBlueEdge2 }
+        } elseif ($script:flashOn) { $bd.Background = $script:brRed1; $bd.BorderBrush = $script:brYellow }
         else { $bd.Background = $script:brRed2; $bd.BorderBrush = $script:brBorder2 }
     }
 }
@@ -979,7 +1254,7 @@ function Set-Startup([bool]$on) {
 }
 $chkStartup.IsChecked = Test-Path $script:startupLnk
 # Re-point the shortcut at this copy of the script, in case the folder was moved.
-if ($chkStartup.IsChecked) { Set-Startup $true }
+if ($chkStartup.IsChecked -and -not $env:TASKALERT_DATA) { Set-Startup $true }
 $chkStartup.add_Checked({ Set-Startup $true })
 $chkStartup.add_Unchecked({ Set-Startup $false })
 
@@ -988,6 +1263,55 @@ $cbAlert.add_SelectionChanged({
     $pnlCustom.Visibility = if ([int]$cbAlert.SelectedItem.Tag -lt 0) { 'Visible' } else { 'Collapsed' }
     if ($txtQuick) { try { Update-QuickPreview } catch {} }
 })
+$cbRepeat.add_SelectionChanged({
+    try {
+        $pnlHours.Visibility = if ([string]$cbRepeat.SelectedItem.Tag -eq 'hours') { 'Visible' } else { 'Collapsed' }
+        if (-not $script:repeatAuto) { return }
+        $r = Get-FormRepeat
+        if (-not $r) { return }
+        # A repeating reminder usually goes off exactly at its time
+        if ([int]$cbAlert.SelectedItem.Tag -eq 240) { [void](Select-AlertOption 0) }
+        # Start today if the chosen time is still ahead
+        $cur = Get-PickedDateTime $dpDeadline $cbHour $cbMinute
+        $now = Get-Date
+        if ($cur -and -not $script:editingId) {
+            $today = $now.Date.AddHours($cur.Hour).AddMinutes($cur.Minute)
+            if ($today -gt $now -and $today -lt $cur -and ($script:formPersonal -or -not (Test-Weekend $today))) {
+                Set-PickedDateTime $dpDeadline $cbHour $cbMinute $today
+                $cur = $today
+            }
+        }
+        $at = if ($cur) { $cur.ToString('HH:mm') } else { 'the chosen time' }
+        if (Get-RepeatHours $r) {
+            Show-Msg ("{0} from {1} until {2}:00, then again from {1} the next day. Pick the start in Time." -f (Get-RepeatLabel $r), $at, $script:hourlyDayEnd)
+        } else {
+            Show-Msg ("{0} at {1} - pick the time in Deadline. First reminder is the date shown there." -f (Get-RepeatLabel $r), $at)
+        }
+    } catch { Write-Log "Repeat select: $_" }
+})
+# Work task / Personal switch
+$script:onTypeChanged = {
+    try {
+        if (-not $script:typeAuto) { return }
+        $personal = [bool]$rbPersonal.IsChecked
+        if ($personal -eq $script:formPersonal) { return }
+        Set-FormType $personal
+        # Personal: start today if the time is still ahead, else tomorrow (weekends are fine)
+        $cur = Get-PickedDateTime $dpDeadline $cbHour $cbMinute
+        if ($personal -and $cur -and -not $script:editingId) {
+            $now = Get-Date
+            $d = $now.Date.AddHours($cur.Hour).AddMinutes($cur.Minute)
+            if ($d -le $now) { $d = $d.AddDays(1) }
+            if ($d -lt $cur) { Set-PickedDateTime $dpDeadline $cbHour $cbMinute $d }
+        }
+        $m = [int]$cbAlert.SelectedItem.Tag
+        if ($personal -and $m -eq 240) { [void](Select-AlertOption 0) }                         # personal: remind at the time
+        elseif (-not $personal -and $m -eq 0 -and -not (Get-FormRepeat)) { [void](Select-AlertOption 240) }
+        if ($txtQuick) { try { Update-QuickPreview } catch {} }
+    } catch { Write-Log "Type switch: $_"; Show-Msg "Error: $_" $true }
+}
+$rbWork.add_Checked($script:onTypeChanged)
+$rbPersonal.add_Checked($script:onTypeChanged)
 $chkShowDone.add_Click({ Update-List })
 $btnClear.add_Click({ Reset-Form; $txtMsg.Text = '' })
 
@@ -996,7 +1320,7 @@ $btnClear.add_Click({ Reset-Form; $txtMsg.Text = '' })
 # =====================================================================
 $script:catFile = Join-Path $script:dataDir 'categories.json'
 $script:categories = New-Object System.Collections.ArrayList
-$script:noCategory = '(No category)'
+$script:noCategory = '(No project)'
 
 function Load-Categories {
     $script:categories.Clear()
@@ -1007,7 +1331,7 @@ function Load-Categories {
             return
         } catch { Write-Log "Load categories: $_" }
     }
-    foreach ($c in 'Work', 'Meeting', 'Report', 'Personal') { [void]$script:categories.Add($c) }
+    foreach ($c in 'Work', 'Meeting', 'Report') { [void]$script:categories.Add($c) }
     Save-Categories
 }
 function Save-Categories {
@@ -1045,7 +1369,7 @@ function Update-CategoryCombo([string]$select = $null) {
 $catDialogXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Categories" Width="360" Height="430" WindowStartupLocation="CenterOwner"
+        Title="Projects" Width="360" Height="430" WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize" ShowInTaskbar="False" FontFamily="Segoe UI" FontSize="13" Background="#F4F5F7">
   <Window.Resources>
     <Style TargetType="Button">
@@ -1055,7 +1379,7 @@ $catDialogXaml = @'
     </Style>
   </Window.Resources>
   <DockPanel Margin="16">
-    <TextBlock DockPanel.Dock="Top" Text="Categories" FontSize="17" FontWeight="SemiBold" Foreground="#C62828" Margin="0,0,0,4"/>
+    <TextBlock DockPanel.Dock="Top" Text="Projects" FontSize="17" FontWeight="SemiBold" Foreground="#C62828" Margin="0,0,0,4"/>
     <TextBlock DockPanel.Dock="Top" Text="Select one to rename or delete it." Foreground="#888" Margin="0,0,0,8"/>
     <DockPanel DockPanel.Dock="Bottom" LastChildFill="False" Margin="0,12,0,0">
       <Button x:Name="bClose" DockPanel.Dock="Right" Content="Close" Margin="0"/>
@@ -1115,7 +1439,7 @@ function Show-CategoryDialog {
     })
     $script:cd_bRename.add_Click({
         $sel = $script:cd_lb.SelectedItem
-        if (-not $sel) { & $script:cd_say 'Select a category to rename.' $true; return }
+        if (-not $sel) { & $script:cd_say 'Select a project to rename.' $true; return }
         $old = [string]$sel.Tag; $new = $script:cd_tName.Text.Trim()
         if (-not $new) { & $script:cd_say 'Type the new name.' $true; return }
         $clash = Find-Category $new
@@ -1129,10 +1453,10 @@ function Show-CategoryDialog {
     })
     $script:cd_bDelete.add_Click({
         $sel = $script:cd_lb.SelectedItem
-        if (-not $sel) { & $script:cd_say 'Select a category to delete.' $true; return }
+        if (-not $sel) { & $script:cd_say 'Select a project to delete.' $true; return }
         $name = [string]$sel.Tag; $u = Get-CategoryUsage $name
-        $q = if ($u) { "Delete '$name'? $u task$(if ($u -ne 1) { 's' }) will have no category." } else { "Delete '$name'?" }
-        if ([System.Windows.MessageBox]::Show($q, 'Categories', 'YesNo', 'Question') -ne 'Yes') { return }
+        $q = if ($u) { "Delete '$name'? $u task$(if ($u -ne 1) { 's' }) will have no project." } else { "Delete '$name'?" }
+        if ([System.Windows.MessageBox]::Show($q, 'Projects', 'YesNo', 'Question') -ne 'Yes') { return }
         $script:categories.Remove($name); Save-Categories
         foreach ($t in $script:tasks) { if ([string]$t.Category -ieq $name) { Set-TaskProp $t 'Category' '' } }
         if ($u) { Save-Tasks }
@@ -1152,11 +1476,15 @@ function Show-CategoryDialog {
 $btnCats.add_Click({ try { Show-CategoryDialog } catch { Write-Log "Category dialog: $_"; Show-Msg "Error: $_" $true } })
 
 # Create a new task, save, refresh, and say when it will remind
-function Add-TaskEntry([string]$name, [string]$details, [datetime]$deadline, [int]$minsBefore, [datetime]$alertAt, [string]$extra = '', [string]$category = '') {
+function Add-TaskEntry([string]$name, [string]$details, [datetime]$deadline, [int]$minsBefore, [datetime]$alertAt, [string]$extra = '', [string]$category = '', [string]$repeat = '', [bool]$personal = $false) {
+    if ($personal) { $category = '' }
     $t = [pscustomobject]@{
         Id = [guid]::NewGuid().ToString()
         Name = $name
         Category = $category
+        Personal = $personal
+        Repeat = $repeat
+        RepeatStart = $deadline.Hour * 60 + $deadline.Minute
         Details = $details
         Deadline = Format-TaskDate $deadline
         AlertAt = Format-TaskDate $alertAt
@@ -1171,13 +1499,19 @@ function Add-TaskEntry([string]$name, [string]$details, [datetime]$deadline, [in
     Update-List
     if ($alertAt -le (Get-Date)) { $when = 'reminder time already passed, so it alerts now' }
     else { $when = 'will remind at ' + (Format-Show $alertAt) }
-    $catTxt = if ($category) { " [$category]" } else { '' }
-    Show-Msg ("Added '{0}'{1} - deadline {2}, {3}.{4}" -f $name, $catTxt, (Format-Show $deadline), $when, $extra)
+    $catTxt = if ($personal) { ' (personal, blue)' } elseif ($category) { " [$category]" } else { '' }
+    if (Get-RepeatHours $repeat) {
+        Show-Msg ("Added '{0}'{1} - {2} from {3:HH:mm} until {4}:00 each day, first time {5}.{6}" -f $name, $catTxt, (Get-RepeatLabel $repeat).ToLower(), $deadline, $script:hourlyDayEnd, (Format-Show $alertAt), $extra)
+    } elseif ($repeat) {
+        Show-Msg ("Added '{0}'{1} - {2} at {3:HH:mm}, first time {4}.{5}" -f $name, $catTxt, (Get-RepeatLabel $repeat).ToLower(), $deadline, (Format-Show $alertAt), $extra)
+    } else {
+        Show-Msg ("Added '{0}'{1} - deadline {2}, {3}.{4}" -f $name, $catTxt, (Format-Show $deadline), $when, $extra)
+    }
     Test-Alerts
 }
 
 # ---------- Quick add box ----------
-$script:quickHintDefault = 'Type e.g. "Send report tomorrow 15:00" or "#Meeting Sync mon 9:30" (#name = category), then press Enter.   Ctrl+Alt+T opens this from anywhere.'
+$script:quickHintDefault = 'Type e.g. "Send report tomorrow 15:00", "#Meeting Sync mon 9:30" (#name = project, #me = personal) or "Timesheet daily 16:30" (repeats), then press Enter.   Ctrl+Alt+T opens this from anywhere.'
 $script:brGray  = New-Brush '#888888'
 $script:brGreen = New-Brush '#2E7D32'
 $script:brOrange = New-Brush '#E65100'
@@ -1189,7 +1523,21 @@ function Get-QuickRemindMinutes {
 }
 
 # "#Work Send report tomorrow" -> category Work (must exist); otherwise use the form's Category
+# "#me Gym daily 18:00" -> personal reminder (blue); also when the form is switched to Personal
 function Get-QuickParsed([string]$txt) {
+    $o = $script:rxOpt
+    $personal = $script:formPersonal
+    $pm = [regex]::Match($txt, '(?<!\S)#(me|personal|cn|canhan|cánhân)(?!\S)', $o)
+    if ($pm.Success) { $personal = $true; $txt = Remove-Match $txt $pm }
+    # "every 4h", "every 2 hours", "mỗi 4 tiếng", "4 tiếng 1 lần" -> every N hours (personal only)
+    $hourly = 0
+    $hm = [regex]::Match($txt, '\bevery\s+(\d{1,2})\s*(?:h|hrs?|hours?)\b|mỗi\s+(\d{1,2})\s*(?:tiếng|giờ|h)\b|\b(\d{1,2})\s*(?:tiếng|giờ|h)\s*(?:1|một)\s*lần', $o)
+    if ($hm.Success) {
+        $hv = @($hm.Groups[1], $hm.Groups[2], $hm.Groups[3]) | Where-Object { $_.Success } | Select-Object -First 1
+        $hourly = [math]::Min([math]::Max([int]$hv.Value, 1), 12)
+        $personal = $true
+        $txt = Remove-Match $txt $hm
+    }
     $cat = Get-FormCategory; $unknown = $null
     $m = [regex]::Match($txt, '(?<!\S)#(\S+)')
     if ($m.Success) {
@@ -1197,9 +1545,42 @@ function Get-QuickParsed([string]$txt) {
         if ($found) { $cat = $found } else { $unknown = $m.Groups[1].Value }
         $txt = Remove-Match $txt $m
     }
-    $r = ConvertFrom-QuickText $txt
+    if ($personal) { $cat = ''; $unknown = $null }
+    # Repeat words: "daily 9:00", "every workday 16:30", "hàng ngày 9h", "weekly fri 15h", "every mon 9:30"
+    $rep = ''
+    $rm = [regex]::Match($txt, '\b(every\s+(work\s*day|week\s*day)s?|weekdays)\b', $o)
+    if ($hourly) { $rep = "hours:$hourly" }
+    elseif ($rm.Success) { $rep = 'workday'; $txt = Remove-Match $txt $rm }
+    elseif (($rm = [regex]::Match($txt, '\b(daily|every\s*day)\b|hàng\s*ngày|mỗi\s*ngày', $o)).Success) {
+        # "daily": workdays for work tasks, really every day for personal reminders
+        $rep = if ($personal) { 'daily' } else { 'workday' }
+        $txt = Remove-Match $txt $rm
+    }
+    else {
+        $rm = [regex]::Match($txt, '\b(weekly|every\s+week)\b|hàng\s*tuần|mỗi\s*tuần', $o)
+        if ($rm.Success) { $rep = 'weekly'; $txt = Remove-Match $txt $rm }
+        else {
+            $rm = [regex]::Match($txt, '\bevery\s+(?=(mon|tue|wed|thu|fri|sat|sun))|mỗi\s+(?=(thứ|chủ\s*nhật|t[2-7]\b|cn\b))', $o)
+            if ($rm.Success) { $rep = 'weekly'; $txt = Remove-Match $txt $rm }
+        }
+    }
+    $now = Get-Date
+    $r = ConvertFrom-QuickText $txt $now $personal
     $r.Category = $cat
-    if ($unknown) { $r.Notes = @($r.Notes) + "no category '#$unknown'" }
+    $r.Repeat = $rep
+    $r.Personal = $personal
+    # Every N hours with no start time given: first reminder N hours from now
+    if ($hourly -and -not $r.Deadline) {
+        $first = $now.AddHours($hourly)
+        $first = $first.AddSeconds(-$first.Second).AddMilliseconds(-$first.Millisecond)
+        # Not at night: after 22:00 start tomorrow at 08:00
+        if ($first.Date -ne $now.Date -or $first -gt $now.Date.AddHours($script:hourlyDayEnd)) {
+            $first = $now.Date.AddDays(1).AddHours(8)
+            $r.Notes = @($r.Notes) + 'night, starts 08:00 tomorrow'
+        }
+        $r.Deadline = $first
+    }
+    if ($unknown) { $r.Notes = @($r.Notes) + "no project '#$unknown'" }
     return $r
 }
 
@@ -1214,11 +1595,17 @@ function Update-QuickPreview {
         $tbQuickHint.Text = "→ No date/time found. Enter puts '$($r.Name)' into the form below so you can pick the deadline."
         $tbQuickHint.Foreground = $script:brOrange
     } else {
-        $mins = Get-QuickRemindMinutes
+        $mins = if ($r.Personal) { 0 } else { Get-QuickRemindMinutes }
         $label = Get-AlertLabel ([pscustomobject]@{ AlertMinutes = $mins; AlertAt = $null })
         $note = if ($r.Notes.Count) { '   (' + ($r.Notes -join ', ') + ')' } else { '' }
-        $catTxt = if ($r.Category) { "   ·   [$($r.Category)]" } else { '' }
-        $tbQuickHint.Text = "→ '{0}'{4}   ·   deadline {1}   ·   remind {2}   ·   Enter to add{3}" -f $r.Name, (Format-Show $r.Deadline), $label, $note, $catTxt
+        $catTxt = if ($r.Personal) { '   ·   🔵 personal' } elseif ($r.Category) { "   ·   [$($r.Category)]" } else { '' }
+        if (Get-RepeatHours $r.Repeat) {
+            $tbQuickHint.Text = "→ '{0}'{3}   ·   🔁 {1}, first {2}, until {4}:00 each day   ·   Enter to add{5}" -f $r.Name, (Get-RepeatLabel $r.Repeat).ToLower(), (Format-Show $r.Deadline), $catTxt, $script:hourlyDayEnd, $note
+        } elseif ($r.Repeat) {
+            $tbQuickHint.Text = "→ '{0}'{4}   ·   🔁 {1} at {2:HH:mm}, first {3}   ·   Enter to add{5}" -f $r.Name, (Get-RepeatLabel $r.Repeat).ToLower(), $r.Deadline, (Format-Show $r.Deadline), $catTxt, $note
+        } else {
+            $tbQuickHint.Text = "→ '{0}'{4}   ·   deadline {1}   ·   remind {2}   ·   Enter to add{3}" -f $r.Name, (Format-Show $r.Deadline), $label, $note, $catTxt
+        }
         $tbQuickHint.Foreground = $script:brGreen
     }
 }
@@ -1233,6 +1620,8 @@ $txtQuick.add_KeyDown({
         if (-not $r.Name) { Show-Msg 'Type a task name too.' $true; return }
         if (-not $r.Deadline) {
             Reset-Form
+            Set-FormType ([bool]$r.Personal)
+            if ($r.Personal) { [void](Select-AlertOption 0) }
             $txtName.Text = $r.Name
             Update-CategoryCombo $r.Category
             $txtQuick.Text = ''
@@ -1240,9 +1629,10 @@ $txtQuick.add_KeyDown({
             $dpDeadline.Focus() | Out-Null
             return
         }
-        $mins = Get-QuickRemindMinutes
+        # Repeating and personal reminders go off exactly at their time
+        $mins = if ($r.Repeat -or $r.Personal) { 0 } else { Get-QuickRemindMinutes }
         $extra = if ($r.Notes.Count) { ' (' + ($r.Notes -join ', ') + ')' } else { '' }
-        Add-TaskEntry $r.Name '' $r.Deadline $mins ($r.Deadline.AddMinutes(-$mins)) $extra $r.Category
+        Add-TaskEntry $r.Name '' $r.Deadline $mins ($r.Deadline.AddMinutes(-$mins)) $extra $r.Category $r.Repeat ([bool]$r.Personal)
         $txtQuick.Text = ''
         $txtQuick.Focus() | Out-Null
     } catch { Write-Log "Quick add: $_"; Show-Msg "Error: $_" $true }
@@ -1256,10 +1646,10 @@ function Set-QuickDeadline([string]$kind) {
     $mi = if ($cur) { $cur.Minute } else { 0 }
     switch ($kind) {
         'today' {
-            if (Test-Weekend $now) { Show-Msg 'Today is a day off - use Tomorrow or pick a date.' $true; return }
+            if ((Test-Weekend $now) -and -not $script:formPersonal) { Show-Msg 'Today is a day off - use Tomorrow or pick a date.' $true; return }
             $d = $now.Date; $h = 17; $mi = 0
         }
-        'tomorrow' { $d = Add-Workdays $now.Date 1 }
+        'tomorrow' { $d = if ($script:formPersonal) { $now.Date.AddDays(1) } else { Add-Workdays $now.Date 1 } }
         'nextmon' {
             # The Monday AFTER the next workday, so it never equals "Tomorrow"
             $d = (Add-Workdays $now.Date 1).AddDays(1)
@@ -1301,7 +1691,7 @@ function Show-DeadlineChange {
 
 # "Today 17:00" makes no sense on Sat/Sun - grey it out then
 function Update-QuickButtons {
-    $wk = Test-Weekend (Get-Date)
+    $wk = (Test-Weekend (Get-Date)) -and -not $script:formPersonal
     $qToday.IsEnabled = -not $wk
     $qToday.ToolTip = if ($wk) { 'Today is a day off' } else { 'Today at 17:00' }
 }
@@ -1377,7 +1767,7 @@ try {
     if ($script:hotkey.Registered) {
         $script:hotkey.add_Pressed({ try { Open-QuickAdd } catch { Write-Log "Hotkey: $_" } })
     } else {
-        $script:quickHintDefault = 'Type e.g. "Send report tomorrow 15:00" or "#Meeting Sync mon 9:30" (#name = category), then press Enter.   (Ctrl+Alt+T is taken by another app.)'
+        $script:quickHintDefault = 'Type e.g. "Send report tomorrow 15:00", "#Meeting Sync mon 9:30" (#name = project, #me = personal) or "Timesheet daily 16:30" (repeats), then press Enter.   (Ctrl+Alt+T is taken by another app.)'
         Write-Log 'Ctrl+Alt+T could not be registered (used by another app).'
     }
 } catch { Write-Log "Hotkey setup: $_" }
@@ -1396,9 +1786,15 @@ $btnAdd.add_Click({
         } else {
             $alertAt = $deadline.AddMinutes(-$minsBefore)
         }
+        $repeat = Get-FormRepeat
+        if ($repeat -eq 'hours:0') { Show-Msg 'Type the number of hours for "Every ... hours" (1-12).' $true; $cbRepeatHours.Focus() | Out-Null; return }
+        $personal = [bool]$rbPersonal.IsChecked
+        $project = if ($personal) { '' } else { Get-FormCategory }
+        # Repeating: keep the custom reminder as a fixed "N minutes before" so it carries to every repeat
+        if ($repeat -and $minsBefore -lt 0) { $minsBefore = [int]($deadline - $alertAt).TotalMinutes }
         $existing = if ($script:editingId) { Find-Task $script:editingId } else { $null }
         if (-not $existing) {
-            Add-TaskEntry $name $txtDetails.Text.Trim() $deadline $minsBefore $alertAt '' (Get-FormCategory)
+            Add-TaskEntry $name $txtDetails.Text.Trim() $deadline $minsBefore $alertAt '' $project $repeat $personal
             Reset-Form
             return
         }
@@ -1412,8 +1808,11 @@ $btnAdd.add_Click({
         $existing.Fired = $false
         $existing.DeadlineFired = ($alertAt -ge $deadline)
         $existing.Done = $false
-        Set-TaskProp $existing 'Category' (Get-FormCategory)
-        $verb = 'Saved'
+        Set-TaskProp $existing 'Category' $project
+        Set-TaskProp $existing 'Personal' $personal
+        Set-TaskProp $existing 'Repeat' $repeat
+        Set-TaskProp $existing 'RepeatStart' ($deadline.Hour * 60 + $deadline.Minute)
+        $verb = if ($repeat) { 'Saved (' + (Get-RepeatLabel $repeat).ToLower() + ')' } else { 'Saved' }
         Save-Tasks
         Reset-Form
         if ($alertAt -le (Get-Date)) { Show-Msg "$verb. Reminder time already passed, so it will alert now." }
@@ -1437,6 +1836,14 @@ $btnEdit.add_Click({
 
 function Switch-TaskDone($t) {
     if (-not $t) { return }
+    if ((Test-Repeat $t) -and -not $t.Done) {
+        # Repeating: "done" means done for this time - move on to the next one
+        Close-Alert $t.Id
+        $next = Move-TaskToNextRepeat $t
+        Save-Tasks; Update-List
+        Show-Msg ("'{0}' done for now - next reminder {1}" -f $t.Name, (Format-Show (Get-TaskDate $t.AlertAt)))
+        return
+    }
     $t.Done = -not $t.Done
     Save-Tasks
     if ($t.Done) { Close-Alert $t.Id }
@@ -1532,9 +1939,21 @@ $script:onMenu = {
                 if ($c -eq $script:noCategory) { $c = '' }
                 Set-TaskProp $t 'Category' $c
                 Save-Tasks; Update-List
-                Show-Msg $(if ($c) { "'$($t.Name)' is now in [$c]." } else { "Removed category from '$($t.Name)'." })
+                Show-Msg $(if ($c) { "'$($t.Name)' is now in [$c]." } else { "Removed project from '$($t.Name)'." })
             }
             'catmanage' { Show-CategoryDialog }
+            'ptoggle'   {
+                $p = -not [bool]$t.Personal
+                Set-TaskProp $t 'Personal' $p
+                if ($p) { Set-TaskProp $t 'Category' '' }
+                Save-Tasks; Update-List
+                Show-Msg $(if ($p) { "'$($t.Name)' is now a personal reminder (blue)." } else { "'$($t.Name)' is now a work task (red)." })
+            }
+            'norepeat'  {
+                Set-TaskProp $t 'Repeat' ''
+                Save-Tasks; Update-List
+                Show-Msg ("'{0}' no longer repeats - it reminds once more at {1}." -f $t.Name, (Format-Show (Get-TaskDate $t.AlertAt)))
+            }
         }
     } catch { Write-Log "Menu: $_"; Show-Msg "Error: $_" $true }
 }
@@ -1580,17 +1999,25 @@ $lvTasks.add_ContextMenuOpening({
         [void]$shift.Items.Add((New-MenuItem '+2 workdays' 'shift:2'))
         [void]$shift.Items.Add((New-MenuItem '+1 week (5 workdays)' 'shift:5'))
         [void]$cm.Items.Add($shift)
-        $catMenu = New-MenuItem '🏷  Category' $null
+        if ($t.Personal) { [void]$cm.Items.Add((New-MenuItem '🔴  Switch to Work task (red)' 'ptoggle')) }
+        else { [void]$cm.Items.Add((New-MenuItem '🔵  Switch to Personal (blue)' 'ptoggle')) }
+        $catMenu = New-MenuItem '🏷  Project' $null
+        if ($t.Personal) { $catMenu.Visibility = 'Collapsed' }
         foreach ($c in @($script:noCategory) + @($script:categories)) {
             $cur = if ([string]$t.Category) { [string]$t.Category } else { $script:noCategory }
             $label = if ($c -ieq $cur) { "✓  $c" } else { "     $c" }
             [void]$catMenu.Items.Add((New-MenuItem $label "cat|$c"))
         }
         [void]$catMenu.Items.Add((New-Object System.Windows.Controls.Separator))
-        [void]$catMenu.Items.Add((New-MenuItem 'Manage categories...' 'catmanage'))
+        [void]$catMenu.Items.Add((New-MenuItem 'Manage projects...' 'catmanage'))
         [void]$cm.Items.Add($catMenu)
         [void]$cm.Items.Add((New-Object System.Windows.Controls.Separator))
-        [void]$cm.Items.Add((New-MenuItem $(if ($t.Done) { '↺  Mark as not done' } else { '✔  Mark done' }) 'done'))
+        if (Test-Repeat $t) {
+            [void]$cm.Items.Add((New-MenuItem '✔  Done for now (skip to next time)' 'done'))
+            [void]$cm.Items.Add((New-MenuItem '⏹  Stop repeating' 'norepeat'))
+        } else {
+            [void]$cm.Items.Add((New-MenuItem $(if ($t.Done) { '↺  Mark as not done' } else { '✔  Mark done' }) 'done'))
+        }
         [void]$cm.Items.Add((New-MenuItem '⧉  Duplicate task' 'copyform'))
         [void]$cm.Items.Add((New-MenuItem '📋  Copy to clipboard' 'clip'))
         $links = @([regex]::Matches([string]$t.Details, $script:urlRegex) | ForEach-Object { $_.Value.TrimEnd('.', ',', ';', ':', ')', ']', '}', '!', '?', "'") })
